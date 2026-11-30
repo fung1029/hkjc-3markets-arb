@@ -1,0 +1,212 @@
+import csv, json, os, subprocess, time, urllib.parse
+from datetime import datetime, timezone, timedelta
+
+CSV_FILE = "hkjc_3markets_arb.csv"
+HK_TZ = timezone(timedelta(hours=8))
+UTC_TZ = timezone.utc
+
+HKJC_GET_URL = "https://info.cld.hkjc.com/graphql/base-get/"
+
+QUERY_MATCH_LIST = "query matchList($startIndex:Int$endIndex:Int$startDate:String$endDate:String$matchIds:[String]$tournIds:[String]$fbOddsTypes:[FBOddsType]!$fbOddsTypesM:[FBOddsType]!$inplayOnly:Boolean$featuredMatchesOnly:Boolean$frontEndIds:[String]$earlySettlementOnly:Boolean$showAllMatch:Boolean){matches(startIndex:$startIndex endIndex:$endIndex startDate:$startDate endDate:$endDate matchIds:$matchIds tournIds:$tournIds fbOddsTypes:$fbOddsTypesM inplayOnly:$inplayOnly featuredMatchesOnly:$featuredMatchesOnly frontEndIds:$frontEndIds earlySettlementOnly:$earlySettlementOnly showAllMatch:$showAllMatch){id frontEndId matchDate kickOffTime status updateAt sequence esIndicatorEnabled homeTeam{id name_en name_ch}awayTeam{id name_en name_ch}tournament{id frontEndId nameProfileId isInteractiveServiceAvailable code name_en name_ch}isInteractiveServiceAvailable inplayDelay venue{code name_en name_ch}tvChannels{code name_en name_ch}liveEvents{id code}featureStartTime featureMatchSequence poolInfo{normalPools inplayPools sellingPools ntsInfo entInfo definedPools ngsInfo{str name_en name_ch instNo}agsInfo{str name_en name_ch}}runningResult{homeScore awayScore corner homeCorner awayCorner}runningResultExtra{homeScore awayScore corner homeCorner awayCorner}adminOperation{remark{typ}}foPools(fbOddsTypes:$fbOddsTypes){id status oddsType instNo inplay name_ch name_en updateAt expectedSuspendDateTime lines{lineId status condition main combinations{combId str status offerEarlySettlement currentOdds selections{selId str name_ch name_en}}}}}}"
+
+FIELDNAMES = [
+    "captured_at_hk", "id", "fb", "league", "kickoff_hk", "home", "away", "mins_to_ko",
+    # 1. 主客和 (HAD)
+    "had_h", "had_d", "had_a", "had_overround",
+    # 2. 讓球盤 (HDC - 主盤口線與水位)
+    "hdc_line", "hdc_h", "hdc_a", "hdc_overround",
+    # 3. 讓球主客和 (HHA - 讓球線與主和客賠率)
+    "hha_line", "hha_h", "hha_d", "hha_a", "hha_overround",
+    # 跨盤口套利 / 合成賠率對比指標
+    "synth_home_plus_05", "synth_away_plus_05", "arb_signal"
+]
+
+def get_gql(query, variables, retries=3):
+    params = urllib.parse.urlencode({
+        "query": query,
+        "variables": json.dumps(variables, separators=(",", ":"))
+    })
+    url = f"{HKJC_GET_URL}?{params}"
+    cmd = [
+        "curl", "-sS", "--compressed", "--max-time", "25", url,
+        "-H", "Accept: application/json",
+        "-H", "Origin: https://bet.hkjc.com",
+        "-H", "Referer: https://bet.hkjc.com/",
+        "-H", "User-Agent: Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/605.1.15 (KHTML, like Gecko) Version/17.0 Safari/605.1.15"
+    ]
+    for attempt in range(retries):
+        try:
+            res = subprocess.run(cmd, capture_output=True, text=True, check=True)
+            return json.loads(res.stdout)
+        except Exception as e:
+            if attempt == retries - 1:
+                return {"errors": [str(e)]}
+            time.sleep(1.5)
+
+def parse_iso(s):
+    if not s:
+        return None
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        return dt if dt.tzinfo else dt.replace(tzinfo=UTC_TZ)
+    except Exception:
+        return None
+
+def fetch_pool(odds_type):
+    results = {}
+    for start_idx in (1, 61, 121, 181, 241):
+        vars_ml = {
+            "fbOddsTypes": [odds_type], "fbOddsTypesM": ["HAD"],
+            "inplayOnly": False, "featuredMatchesOnly": False,
+            "startDate": None, "endDate": None, "tournIds": None, "matchIds": None,
+            "tournId": None, "tournProfileId": None, "subType": None,
+            "startIndex": start_idx, "endIndex": start_idx + 59,
+            "frontEndIds": None, "earlySettlementOnly": False, "showAllMatch": False,
+            "tday": None, "tIdList": None
+        }
+        data = get_gql(QUERY_MATCH_LIST, vars_ml)
+        if not data or data.get("errors"):
+            print(f"[{odds_type}] API warning:", data.get("errors") if data else "No data")
+            break
+        batch = ((data.get("data") or {}).get("matches")) or []
+        for m in batch:
+            fb = (m.get("frontEndId") or "").strip()
+            if fb:
+                results[fb] = m
+        if len(batch) < 60:
+            break
+    return results
+
+def dutching_2way(o1, o2):
+    try:
+        o1, o2 = float(o1), float(o2)
+        if o1 <= 1.0 or o2 <= 1.0:
+            return None
+        return round(1.0 / (1.0 / o1 + 1.0 / o2), 4)
+    except Exception:
+        return None
+
+def calc_overround(odds_list):
+    try:
+        vals = [float(x) for x in odds_list if x]
+        if len(vals) != len(odds_list) or any(v <= 0 for v in vals):
+            return ""
+        return f"{round(sum(1.0 / v for v in vals) * 100, 2)}%"
+    except Exception:
+        return ""
+
+def main():
+    now_utc = datetime.now(UTC_TZ)
+    now_hk_str = now_utc.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
+
+    # 逐個獨立抓取三個核心盤口，互不影響
+    had_map = fetch_pool("HAD")
+    time.sleep(0.2)
+    hdc_map = fetch_pool("HDC")
+    time.sleep(0.2)
+    hha_map = fetch_pool("HHA")
+
+    all_fbs = sorted(set(had_map.keys()) | set(hdc_map.keys()) | set(hha_map.keys()))
+    rows_out = []
+
+    for fb in all_fbs:
+        base_m = had_map.get(fb) or hdc_map.get(fb) or hha_map.get(fb)
+        ko_dt = parse_iso(base_m.get("kickOffTime"))
+        if not ko_dt:
+            continue
+        mins_to_ko = round((ko_dt - now_utc).total_seconds() / 60.0, 1)
+        if mins_to_ko < -15:
+            continue
+
+        row = {k: "" for k in FIELDNAMES}
+        row.update({
+            "captured_at_hk": now_hk_str,
+            "id": str(base_m.get("id", "")),
+            "fb": fb,
+            "league": ((base_m.get("tournament") or {}).get("name_ch") or "").strip(),
+            "kickoff_hk": ko_dt.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M"),
+            "home": ((base_m.get("homeTeam") or {}).get("name_ch") or "").strip(),
+            "away": ((base_m.get("awayTeam") or {}).get("name_ch") or "").strip(),
+            "mins_to_ko": str(mins_to_ko),
+        })
+
+        # 1. 解析 HAD
+        if fb in had_map:
+            for p in (had_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HAD" and p.get("lines"):
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (p["lines"][0].get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "D", "A")):
+                        row["had_h"], row["had_d"], row["had_a"] = combs["H"], combs["D"], combs["A"]
+                        row["had_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
+
+        # 2. 解析 HDC (取主盤口線)
+        if fb in hdc_map:
+            for p in (hdc_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HDC" and p.get("lines"):
+                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "A")):
+                        row["hdc_line"] = str(ml.get("condition") or "").strip()
+                        row["hdc_h"], row["hdc_a"] = combs["H"], combs["A"]
+                        row["hdc_overround"] = calc_overround([combs["H"], combs["A"]])
+
+        # 3. 解析 HHA
+        if fb in hha_map:
+            for p in (hha_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HHA" and p.get("lines"):
+                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "D", "A")):
+                        row["hha_line"] = str(ml.get("condition") or "").strip()
+                        row["hha_h"], row["hha_d"], row["hha_a"] = combs["H"], combs["D"], combs["A"]
+                        row["hha_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
+
+        # 4. 自動計算合成賠率與跨盤口套利對比
+        signals = []
+        if row["had_h"] and row["had_d"] and row["had_a"]:
+            sh05 = dutching_2way(row["had_h"], row["had_d"])  # 主勝+和 = 主受讓+0.5
+            sa05 = dutching_2way(row["had_a"], row["had_d"])  # 客勝+和 = 客受讓+0.5
+            row["synth_home_plus_05"] = str(sh05 or "")
+            row["synth_away_plus_05"] = str(sa05 or "")
+
+            # 對比 HDC +0.5 與 HAD 合成雙勝
+            if row["hdc_line"] in ("+0.5", "0/+0.5", "+0.5/1.0") and row["hdc_h"] and sh05:
+                if row["hdc_line"] == "+0.5":
+                    diff = round(float(row["hdc_h"]) - sh05, 3)
+                    if diff >= 0.04:
+                        signals.append(f"HDC_H+0.5_BETTER(+{diff})")
+                    elif diff <= -0.04:
+                        signals.append(f"HAD_HD_SYNTH_BETTER(+{abs(diff)})")
+            if row["hdc_line"] in ("-0.5", "-0.5/-1.0", "0/-0.5") and row["hdc_a"] and sa05:
+                if row["hdc_line"] == "-0.5":
+                    diff = round(float(row["hdc_a"]) - sa05, 3)
+                    if diff >= 0.04:
+                        signals.append(f"HDC_A+0.5_BETTER(+{diff})")
+                    elif diff <= -0.04:
+                        signals.append(f"HAD_AD_SYNTH_BETTER(+{abs(diff)})")
+
+            # 對比 HHA (-1 / +1) 與 HAD 合成雙勝
+            if row["hha_line"] == "+1" and row["hha_h"] and sh05:
+                diff = round(float(row["hha_h"]) - sh05, 3)
+                if diff >= 0.03:
+                    signals.append(f"HHA_H+1_BETTER(+{diff})")
+            if row["hha_line"] == "-1" and row["hha_a"] and sa05:
+                diff = round(float(row["hha_a"]) - sa05, 3)
+                if diff >= 0.03:
+                    signals.append(f"HHA_A-1_BETTER(+{diff})")
+
+        row["arb_signal"] = "|".join(signals)
+        rows_out.append(row)
+
+    file_exists = os.path.exists(CSV_FILE)
+    with open(CSV_FILE, "a", encoding="utf-8-sig", newline="") as f:
+        writer = csv.DictWriter(f, fieldnames=FIELDNAMES, quoting=csv.QUOTE_ALL)
+        if not file_exists:
+            writer.writeheader()
+        for r in rows_out:
+            writer.writerow(r)
+
+    print(f"[{now_hk_str}] 3-Markets snapshot OK: HAD={len(had_map)}, HDC={len(hdc_map)}, HHA={len(hha_map)}, saved={len(rows_out)} rows.")
+
+if __name__ == "__main__":
+    main()
