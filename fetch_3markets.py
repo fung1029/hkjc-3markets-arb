@@ -11,19 +11,24 @@ QUERY_MATCH_LIST = "query matchList($startIndex:Int$endIndex:Int$startDate:Strin
 
 QUERY_MATCH_RESULTS = "query matchResults($startDate:String$endDate:String$startIndex:Int$endIndex:Int$teamId:String){matchNumByDate(startDate:$startDate endDate:$endDate teamId:$teamId){total}matches:matchResult(startDate:$startDate endDate:$endDate startIndex:$startIndex endIndex:$endIndex teamId:$teamId){id status frontEndId matchDayOfWeek matchNumber matchDate kickOffTime sequence homeTeam{id name_en name_ch}awayTeam{id name_en name_ch}tournament{code name_en name_ch}results{homeResult awayResult ttlCornerResult resultConfirmType payoutConfirmed stageId resultType sequence}poolInfo{payoutRefundPools refundPools ntsInfo entInfo definedPools ngsInfo{str name_en name_ch instNo}agsInfo{str name_en name_ch}}}}"
 
-FIELDNAMES = [
-    "id", "fb", "league", "kickoff_hk", "home", "away", "last_updated_hk", "mins_to_ko",
-    # 1. 主客和 (HAD)
-    "had_h", "had_d", "had_a", "had_overround",
-    # 2. 讓球盤 (HDC)
-    "hdc_line", "hdc_h", "hdc_a", "hdc_overround",
-    # 3. 讓球主客和 (HHA)
-    "hha_line", "hha_h", "hha_d", "hha_a", "hha_overround",
-    # 合成賠率與套利訊號
-    "synth_home_plus_05", "synth_away_plus_05", "arb_signal",
-    # 4. 自動扒賽果與三盤口結算
-    "result_home", "result_away", "had_result", "hdc_result", "hha_result", "result_checked_hk"
-]
+NODES = ["open", "within120", "within60", "within15"]
+
+def build_fieldnames():
+    cols = ["id", "fb", "league", "kickoff_hk", "home", "away", "last_updated_hk", "mins_to_ko"]
+    for n in NODES:
+        cols.extend([
+            f"{n}_status", f"{n}_captured_hk",
+            f"{n}_had_h", f"{n}_had_d", f"{n}_had_a",
+            f"{n}_hdc_line", f"{n}_hdc_h", f"{n}_hdc_a",
+            f"{n}_hha_line", f"{n}_hha_h", f"{n}_hha_d", f"{n}_hha_a",
+            f"{n}_arb_signal"
+        ])
+    cols.extend([
+        "result_home", "result_away", "had_result", "hdc_result", "hha_result", "result_checked_hk"
+    ])
+    return cols
+
+FIELDNAMES = build_fieldnames()
 
 def get_gql(query, variables, retries=3):
     params = urllib.parse.urlencode({
@@ -92,14 +97,68 @@ def dutching_2way(o1, o2):
     except Exception:
         return None
 
-def calc_overround(odds_list):
-    try:
-        vals = [float(x) for x in odds_list if x]
-        if len(vals) != len(odds_list) or any(v <= 0 for v in vals):
-            return ""
-        return f"{round(sum(1.0 / v for v in vals) * 100, 2)}%"
-    except Exception:
+def calc_arb_signals(had, hdc, hha):
+    signals = []
+    if not had:
         return ""
+    had_h, had_d, had_a = had
+    sh05 = dutching_2way(had_h, had_d)
+    sa05 = dutching_2way(had_a, had_d)
+
+    if hdc:
+        hdc_line, hdc_h, hdc_a = hdc
+        if hdc_line == "+0.5" and sh05:
+            diff = round(float(hdc_h) - sh05, 3)
+            if diff >= 0.03:
+                signals.append(f"HDC_H+0.5_BETTER(+{diff})")
+            elif diff <= -0.03:
+                signals.append(f"HAD_HD_SYNTH_BETTER(+{abs(diff)})")
+        if hdc_line == "-0.5" and sa05:
+            diff = round(float(hdc_a) - sa05, 3)
+            if diff >= 0.03:
+                signals.append(f"HDC_A+0.5_BETTER(+{diff})")
+            elif diff <= -0.03:
+                signals.append(f"HAD_AD_SYNTH_BETTER(+{abs(diff)})")
+        if hdc_line == "-0.5":
+            diff = round(float(hdc_h) - float(had_h), 3)
+            if diff >= 0.02:
+                signals.append(f"HDC_H-0.5_BETTER_THAN_HAD(+{diff})")
+            elif diff <= -0.03:
+                signals.append(f"HAD_H_BETTER_THAN_HDC(+{abs(diff)})")
+        if hdc_line == "+0.5":
+            diff = round(float(hdc_a) - float(had_a), 3)
+            if diff >= 0.02:
+                signals.append(f"HDC_A-0.5_BETTER_THAN_HAD(+{diff})")
+            elif diff <= -0.03:
+                signals.append(f"HAD_A_BETTER_THAN_HDC(+{abs(diff)})")
+
+    if hha:
+        hha_line, hha_h, hha_d, hha_a = hha
+        if hha_line == "+1" and sh05:
+            diff = round(float(hha_h) - sh05, 3)
+            if diff >= 0.02:
+                signals.append(f"HHA_H+1_BETTER(+{diff})")
+            elif diff <= -0.04:
+                signals.append(f"HAD_HD_BETTER_THAN_HHA(+{abs(diff)})")
+        if hha_line == "-1" and sa05:
+            diff = round(float(hha_a) - sa05, 3)
+            if diff >= 0.02:
+                signals.append(f"HHA_A-1_BETTER(+{diff})")
+            elif diff <= -0.04:
+                signals.append(f"HAD_AD_BETTER_THAN_HHA(+{abs(diff)})")
+
+    return "|".join(signals)
+
+def write_node(row, prefix, captured_hk, had, hdc, hha):
+    row[f"{prefix}_status"] = "recorded"
+    row[f"{prefix}_captured_hk"] = captured_hk
+    if had:
+        row[f"{prefix}_had_h"], row[f"{prefix}_had_d"], row[f"{prefix}_had_a"] = had
+    if hdc:
+        row[f"{prefix}_hdc_line"], row[f"{prefix}_hdc_h"], row[f"{prefix}_hdc_a"] = hdc
+    if hha:
+        row[f"{prefix}_hha_line"], row[f"{prefix}_hha_h"], row[f"{prefix}_hha_d"], row[f"{prefix}_hha_a"] = hha
+    row[f"{prefix}_arb_signal"] = calc_arb_signals(had, hdc, hha)
 
 def settle_hdc(line_str, h_sc, a_sc):
     if not line_str:
@@ -140,16 +199,19 @@ def main():
     rows_by_fb, ordered_fbs = {}, []
     if os.path.exists(CSV_FILE):
         with open(CSV_FILE, "r", encoding="utf-8-sig") as f:
-            for r in csv.DictReader(f):
+            reader = csv.DictReader(f)
+            # 若舊表頭無節點欄位，自動平滑升級保留賽事基本資料
+            for r in reader:
                 fb = (r.get("fb") or "").strip()
                 if fb:
-                    rows_by_fb[fb] = r
+                    upgraded = {k: r.get(k, "") for k in FIELDNAMES}
+                    rows_by_fb[fb] = upgraded
                     ordered_fbs.append(fb)
 
     now_utc = datetime.now(UTC_TZ)
     now_hk_str = now_utc.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. 抓取開售中的三盤口賠率
+    # 1. 抓取三盤口賠率
     had_map = fetch_pool_paired(["HAD", "EHA"])
     time.sleep(0.2)
     hdc_map = fetch_pool_paired(["HDC", "EDC"])
@@ -166,14 +228,51 @@ def main():
             continue
         mins_to_ko = round((ko_dt - now_utc).total_seconds() / 60.0, 1)
         if mins_to_ko < 0:
-            continue  # 開波後不再覆寫賽前最後賠率
+            continue
+
+        # 解析 HAD
+        had_val = None
+        if fb in had_map:
+            for p in (had_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HAD" and p.get("lines"):
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (p["lines"][0].get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "D", "A")):
+                        had_val = (combs["H"], combs["D"], combs["A"])
+
+        # 解析 HDC
+        hdc_val = None
+        if fb in hdc_map:
+            for p in (hdc_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HDC" and p.get("lines"):
+                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "A")):
+                        hdc_val = (str(ml.get("condition") or "").strip(), combs["H"], combs["A"])
+
+        # 解析 HHA
+        hha_val = None
+        if fb in hha_map:
+            for p in (hha_map[fb].get("foPools") or []):
+                if p.get("oddsType") == "HHA" and p.get("lines"):
+                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
+                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
+                    if all(k in combs for k in ("H", "D", "A")):
+                        hha_val = (str(ml.get("condition") or "").strip(), combs["H"], combs["D"], combs["A"])
+
+        if not (had_val or hdc_val or hha_val):
+            continue
 
         if fb not in rows_by_fb:
             row = {k: "" for k in FIELDNAMES}
+            for n in NODES:
+                row[f"{n}_status"] = "pending"
             rows_by_fb[fb] = row
             ordered_fbs.append(fb)
         else:
             row = rows_by_fb[fb]
+            for n in NODES:
+                if not row.get(f"{n}_status"):
+                    row[f"{n}_status"] = "pending"
 
         row.update({
             "id": str(base_m.get("id", "")),
@@ -186,82 +285,26 @@ def main():
             "mins_to_ko": str(mins_to_ko),
         })
 
-        # HAD
-        if fb in had_map:
-            for p in (had_map[fb].get("foPools") or []):
-                if p.get("oddsType") == "HAD" and p.get("lines"):
-                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (p["lines"][0].get("combinations") or []) if c.get("currentOdds")}
-                    if all(k in combs for k in ("H", "D", "A")):
-                        row["had_h"], row["had_d"], row["had_a"] = combs["H"], combs["D"], combs["A"]
-                        row["had_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
+        # 四大時間節點鎖定邏輯
+        # 1. open (開盤)
+        if row.get("open_status") != "recorded":
+            write_node(row, "open", now_hk_str, had_val, hdc_val, hha_val)
 
-        # HDC
-        if fb in hdc_map:
-            for p in (hdc_map[fb].get("foPools") or []):
-                if p.get("oddsType") == "HDC" and p.get("lines"):
-                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
-                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
-                    if all(k in combs for k in ("H", "A")):
-                        row["hdc_line"] = str(ml.get("condition") or "").strip()
-                        row["hdc_h"], row["hdc_a"] = combs["H"], combs["A"]
-                        row["hdc_overround"] = calc_overround([combs["H"], combs["A"]])
+        # 2. within120 (賽前 2 小時內)
+        if row.get("within120_status") != "recorded" and 0 < mins_to_ko <= 120:
+            write_node(row, "within120", now_hk_str, had_val, hdc_val, hha_val)
 
-        # HHA
-        if fb in hha_map:
-            for p in (hha_map[fb].get("foPools") or []):
-                if p.get("oddsType") == "HHA" and p.get("lines"):
-                    ml = next((l for l in p["lines"] if l.get("main")), p["lines"][0])
-                    combs = {str(c.get("str", "")).upper(): str(c.get("currentOdds")) for c in (ml.get("combinations") or []) if c.get("currentOdds")}
-                    if all(k in combs for k in ("H", "D", "A")):
-                        row["hha_line"] = str(ml.get("condition") or "").strip()
-                        row["hha_h"], row["hha_d"], row["hha_a"] = combs["H"], combs["D"], combs["A"]
-                        row["hha_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
+        # 3. within60 (賽前 1 小時內)
+        if row.get("within60_status") != "recorded" and 0 < mins_to_ko <= 60:
+            write_node(row, "within60", now_hk_str, had_val, hdc_val, hha_val)
 
-        # 套利合成計算
-        signals = []
-        if row["had_h"] and row["had_d"] and row["had_a"]:
-            sh05 = dutching_2way(row["had_h"], row["had_d"])
-            sa05 = dutching_2way(row["had_a"], row["had_d"])
-            row["synth_home_plus_05"] = str(sh05 or "")
-            row["synth_away_plus_05"] = str(sa05 or "")
+        # 4. within15 (賽前 15 分鐘內)
+        if row.get("within15_status") != "recorded" and 0 < mins_to_ko <= 18:
+            write_node(row, "within15", now_hk_str, had_val, hdc_val, hha_val)
 
-            if row["hdc_line"] == "+0.5" and row["hdc_h"] and sh05:
-                diff = round(float(row["hdc_h"]) - sh05, 3)
-                if diff >= 0.03:
-                    signals.append(f"HDC_H+0.5_BETTER(+{diff})")
-                elif diff <= -0.03:
-                    signals.append(f"HAD_HD_SYNTH_BETTER(+{abs(diff)})")
-            if row["hdc_line"] == "-0.5" and row["hdc_a"] and sa05:
-                diff = round(float(row["hdc_a"]) - sa05, 3)
-                if diff >= 0.03:
-                    signals.append(f"HDC_A+0.5_BETTER(+{diff})")
-                elif diff <= -0.03:
-                    signals.append(f"HAD_AD_SYNTH_BETTER(+{abs(diff)})")
-            if row["hdc_line"] == "-0.5" and row["hdc_h"]:
-                diff = round(float(row["hdc_h"]) - float(row["had_h"]), 3)
-                if diff >= 0.02:
-                    signals.append(f"HDC_H-0.5_BETTER_THAN_HAD(+{diff})")
-                elif diff <= -0.03:
-                    signals.append(f"HAD_H_BETTER_THAN_HDC(+{abs(diff)})")
-            if row["hdc_line"] == "+0.5" and row["hdc_a"]:
-                diff = round(float(row["hdc_a"]) - float(row["had_a"]), 3)
-                if diff >= 0.02:
-                    signals.append(f"HDC_A-0.5_BETTER_THAN_HAD(+{diff})")
-                elif diff <= -0.03:
-                    signals.append(f"HAD_A_BETTER_THAN_HDC(+{abs(diff)})")
-            if row["hha_line"] == "+1" and row["hha_h"] and sh05:
-                diff = round(float(row["hha_h"]) - sh05, 3)
-                if diff >= 0.02:
-                    signals.append(f"HHA_H+1_BETTER(+{diff})")
-            if row["hha_line"] == "-1" and row["hha_a"] and sa05:
-                diff = round(float(row["hha_a"]) - sa05, 3)
-                if diff >= 0.02:
-                    signals.append(f"HHA_A-1_BETTER(+{diff})")
-
-        row["arb_signal"] = "|".join(signals)
         updated += 1
 
-    # 2. 自動查詢已完場賽果並結算三盤口勝負
+    # 2. 自動查詢已完場賽果並以最新有效節點盤口線結算
     settled = 0
     try:
         res_vars = {"variables": {"startDate": None, "endDate": None, "startIndex": None, "endIndex": None, "teamId": None}}
@@ -275,11 +318,14 @@ def main():
                     if r_item.get("homeResult") is not None and r_item.get("awayResult") is not None:
                         h_sc, a_sc = int(r_item["homeResult"]), int(r_item["awayResult"])
                         r = rows_by_fb[fb]
+                        # 取最接近開賽已記錄嘅盤口線作結算參考
+                        ref_hdc_line = next((r.get(f"{n}_hdc_line") for n in ("within15", "within60", "within120", "open") if r.get(f"{n}_hdc_line")), "")
+                        ref_hha_line = next((r.get(f"{n}_hha_line") for n in ("within15", "within60", "within120", "open") if r.get(f"{n}_hha_line")), "")
                         r["result_home"] = str(h_sc)
                         r["result_away"] = str(a_sc)
                         r["had_result"] = "H" if h_sc > a_sc else ("A" if a_sc > h_sc else "D")
-                        r["hdc_result"] = settle_hdc(r.get("hdc_line", ""), h_sc, a_sc)
-                        r["hha_result"] = settle_hha(r.get("hha_line", ""), h_sc, a_sc)
+                        r["hdc_result"] = settle_hdc(ref_hdc_line, h_sc, a_sc)
+                        r["hha_result"] = settle_hha(ref_hha_line, h_sc, a_sc)
                         r["result_checked_hk"] = now_hk_str
                         settled += 1
                         break
@@ -292,7 +338,7 @@ def main():
         for fb in ordered_fbs:
             writer.writerow({k: rows_by_fb[fb].get(k, "") for k in FIELDNAMES})
 
-    print(f"[{now_hk_str}] 3-Markets OK: HAD={len(had_map)}, HDC={len(hdc_map)}, HHA={len(hha_map)} | updated={updated}, settled={settled}")
+    print(f"[{now_hk_str}] 4-Node 3-Markets OK: HAD={len(had_map)}, HDC={len(hdc_map)}, HHA={len(hha_map)} | updated={updated}, settled={settled}")
 
 if __name__ == "__main__":
     main()
