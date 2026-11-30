@@ -17,7 +17,7 @@ FIELDNAMES = [
     "hdc_line", "hdc_h", "hdc_a", "hdc_overround",
     # 3. 讓球主客和 (HHA - 讓球線與主和客賠率)
     "hha_line", "hha_h", "hha_d", "hha_a", "hha_overround",
-    # 跨盤口套利 / 合成賠率對比指標
+    # 跨盤口合成賠率與套利差價指標
     "synth_home_plus_05", "synth_away_plus_05", "arb_signal"
 ]
 
@@ -52,12 +52,14 @@ def parse_iso(s):
     except Exception:
         return None
 
-def fetch_pool(odds_type):
+def fetch_pool_paired(odds_list):
     results = {}
     for start_idx in (1, 61, 121, 181, 241):
         vars_ml = {
-            "fbOddsTypes": [odds_type], "fbOddsTypesM": ["HAD"],
-            "inplayOnly": False, "featuredMatchesOnly": False,
+            "fbOddsTypes": odds_list,
+            "fbOddsTypesM": odds_list,
+            "inplayOnly": False,
+            "featuredMatchesOnly": False,
             "startDate": None, "endDate": None, "tournIds": None, "matchIds": None,
             "tournId": None, "tournProfileId": None, "subType": None,
             "startIndex": start_idx, "endIndex": start_idx + 59,
@@ -66,7 +68,7 @@ def fetch_pool(odds_type):
         }
         data = get_gql(QUERY_MATCH_LIST, vars_ml)
         if not data or data.get("errors"):
-            print(f"[{odds_type}] API warning:", data.get("errors") if data else "No data")
+            print(f"[{odds_list}] API warning:", data.get("errors") if data else "No data")
             break
         batch = ((data.get("data") or {}).get("matches")) or []
         for m in batch:
@@ -99,12 +101,12 @@ def main():
     now_utc = datetime.now(UTC_TZ)
     now_hk_str = now_utc.astimezone(HK_TZ).strftime("%Y-%m-%d %H:%M:%S")
 
-    # 逐個獨立抓取三個核心盤口，互不影響
-    had_map = fetch_pool("HAD")
+    # 三組官網原裝白名單配對查詢
+    had_map = fetch_pool_paired(["HAD", "EHA"])
     time.sleep(0.2)
-    hdc_map = fetch_pool("HDC")
+    hdc_map = fetch_pool_paired(["HDC", "EDC"])
     time.sleep(0.2)
-    hha_map = fetch_pool("HHA")
+    hha_map = fetch_pool_paired(["HHA", "EHH"])
 
     all_fbs = sorted(set(had_map.keys()) | set(hdc_map.keys()) | set(hha_map.keys()))
     rows_out = []
@@ -130,7 +132,7 @@ def main():
             "mins_to_ko": str(mins_to_ko),
         })
 
-        # 1. 解析 HAD
+        # 1. 解析 HAD (主客和)
         if fb in had_map:
             for p in (had_map[fb].get("foPools") or []):
                 if p.get("oddsType") == "HAD" and p.get("lines"):
@@ -139,7 +141,7 @@ def main():
                         row["had_h"], row["had_d"], row["had_a"] = combs["H"], combs["D"], combs["A"]
                         row["had_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
 
-        # 2. 解析 HDC (取主盤口線)
+        # 2. 解析 HDC (讓球盤 - 取主盤口線)
         if fb in hdc_map:
             for p in (hdc_map[fb].get("foPools") or []):
                 if p.get("oddsType") == "HDC" and p.get("lines"):
@@ -150,7 +152,7 @@ def main():
                         row["hdc_h"], row["hdc_a"] = combs["H"], combs["A"]
                         row["hdc_overround"] = calc_overround([combs["H"], combs["A"]])
 
-        # 3. 解析 HHA
+        # 3. 解析 HHA (讓球主客和)
         if fb in hha_map:
             for p in (hha_map[fb].get("foPools") or []):
                 if p.get("oddsType") == "HHA" and p.get("lines"):
@@ -161,7 +163,7 @@ def main():
                         row["hha_h"], row["hha_d"], row["hha_a"] = combs["H"], combs["D"], combs["A"]
                         row["hha_overround"] = calc_overround([combs["H"], combs["D"], combs["A"]])
 
-        # 4. 自動計算合成賠率與跨盤口套利對比
+        # 4. 計算合成賠率與跨盤口套利對比指標
         signals = []
         if row["had_h"] and row["had_d"] and row["had_a"]:
             sh05 = dutching_2way(row["had_h"], row["had_d"])  # 主勝+和 = 主受讓+0.5
@@ -169,31 +171,50 @@ def main():
             row["synth_home_plus_05"] = str(sh05 or "")
             row["synth_away_plus_05"] = str(sa05 or "")
 
-            # 對比 HDC +0.5 與 HAD 合成雙勝
-            if row["hdc_line"] in ("+0.5", "0/+0.5", "+0.5/1.0") and row["hdc_h"] and sh05:
-                if row["hdc_line"] == "+0.5":
-                    diff = round(float(row["hdc_h"]) - sh05, 3)
-                    if diff >= 0.04:
-                        signals.append(f"HDC_H+0.5_BETTER(+{diff})")
-                    elif diff <= -0.04:
-                        signals.append(f"HAD_HD_SYNTH_BETTER(+{abs(diff)})")
-            if row["hdc_line"] in ("-0.5", "-0.5/-1.0", "0/-0.5") and row["hdc_a"] and sa05:
-                if row["hdc_line"] == "-0.5":
-                    diff = round(float(row["hdc_a"]) - sa05, 3)
-                    if diff >= 0.04:
-                        signals.append(f"HDC_A+0.5_BETTER(+{diff})")
-                    elif diff <= -0.04:
-                        signals.append(f"HAD_AD_SYNTH_BETTER(+{abs(diff)})")
+            # A. 對比 HDC +0.5 與 HAD 合成雙勝
+            if row["hdc_line"] == "+0.5" and row["hdc_h"] and sh05:
+                diff = round(float(row["hdc_h"]) - sh05, 3)
+                if diff >= 0.03:
+                    signals.append(f"HDC_H+0.5_BETTER(+{diff})")
+                elif diff <= -0.03:
+                    signals.append(f"HAD_HD_SYNTH_BETTER(+{abs(diff)})")
 
-            # 對比 HHA (-1 / +1) 與 HAD 合成雙勝
+            if row["hdc_line"] == "-0.5" and row["hdc_a"] and sa05:
+                diff = round(float(row["hdc_a"]) - sa05, 3)
+                if diff >= 0.03:
+                    signals.append(f"HDC_A+0.5_BETTER(+{diff})")
+                elif diff <= -0.03:
+                    signals.append(f"HAD_AD_SYNTH_BETTER(+{abs(diff)})")
+
+            # B. 對比 HDC -0.5 主勝 與 HAD 獨贏主勝 (同一賽果：主隊贏波即全贏)
+            if row["hdc_line"] == "-0.5" and row["hdc_h"]:
+                diff = round(float(row["hdc_h"]) - float(row["had_h"]), 3)
+                if diff >= 0.02:
+                    signals.append(f"HDC_H-0.5_BETTER_THAN_HAD(+{diff})")
+                elif diff <= -0.03:
+                    signals.append(f"HAD_H_BETTER_THAN_HDC(+{abs(diff)})")
+
+            if row["hdc_line"] == "+0.5" and row["hdc_a"]:
+                diff = round(float(row["hdc_a"]) - float(row["had_a"]), 3)
+                if diff >= 0.02:
+                    signals.append(f"HDC_A-0.5_BETTER_THAN_HAD(+{diff})")
+                elif diff <= -0.03:
+                    signals.append(f"HAD_A_BETTER_THAN_HDC(+{abs(diff)})")
+
+            # C. 對比 HHA (+1 / -1) 與 HAD 合成雙勝
             if row["hha_line"] == "+1" and row["hha_h"] and sh05:
                 diff = round(float(row["hha_h"]) - sh05, 3)
-                if diff >= 0.03:
+                if diff >= 0.02:
                     signals.append(f"HHA_H+1_BETTER(+{diff})")
+                elif diff <= -0.04:
+                    signals.append(f"HAD_HD_BETTER_THAN_HHA(+{abs(diff)})")
+
             if row["hha_line"] == "-1" and row["hha_a"] and sa05:
                 diff = round(float(row["hha_a"]) - sa05, 3)
-                if diff >= 0.03:
+                if diff >= 0.02:
                     signals.append(f"HHA_A-1_BETTER(+{diff})")
+                elif diff <= -0.04:
+                    signals.append(f"HAD_AD_BETTER_THAN_HHA(+{abs(diff)})")
 
         row["arb_signal"] = "|".join(signals)
         rows_out.append(row)
