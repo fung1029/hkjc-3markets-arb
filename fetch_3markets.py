@@ -71,7 +71,6 @@ def parse_hk_str(s):
         return None
 
 def fetch_pool_single_page(odds_list):
-    """抓取馬會預設放行的前 60 場有效盤口（避免第 2 頁觸發 BAD_REQUEST）"""
     results = {}
     vars_ml = {
         "fbOddsTypes": odds_list,
@@ -177,7 +176,6 @@ def main():
                 if r_old.get(f"{n}_status") == "pending":
                     r_old[f"{n}_status"] = "missed"
 
-    # 依次嘗試 HDC 與 HHA 合法組合
     hdc_map = fetch_pool_single_page(["HDC", "EDC"]) or fetch_pool_single_page(["HDC"])
     time.sleep(0.2)
     hha_map = fetch_pool_single_page(["HHA"]) or fetch_pool_single_page(["HHA", "EHH"])
@@ -244,10 +242,9 @@ def main():
 
         updated += 1
 
-    # 使用海外 IP 兼容的無日期預設賽果查詢，自動結算完場賽事
     settled = 0
     try:
-        res_vars = {"variables": {"startDate": None, "endDate": None, "startIndex": None, "endIndex": None, "teamId": None}}
+        res_vars = {"startDate": None, "endDate": None, "startIndex": 1, "endIndex": 60, "teamId": None}
         res_data = get_gql(QUERY_MATCH_RESULTS, res_vars)
         for mr in (((res_data.get("data") or {}).get("matches")) or []):
             fb = (mr.get("frontEndId") or "").strip()
