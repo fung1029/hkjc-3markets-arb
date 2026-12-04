@@ -19,17 +19,6 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Connect to Tailscale Network
-        uses: tailscale/github-action@v2
-        with:
-          authkey: ${{ secrets.TS_AUTHKEY }}
-
-      - name: Route Traffic via HK Exit Node (100.117.218.90)
-        run: |
-          sudo tailscale set --exit-node=100.117.218.90 --exit-node-allow-lan-access=true
-          sleep 2
-          echo "Exit Country: $(curl -s https://ipinfo.io/country)"
-
       - name: Set up Python
         uses: actions/setup-python@v5
         with:
