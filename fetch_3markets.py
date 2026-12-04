@@ -70,9 +70,8 @@ def parse_hk_str(s):
     except Exception:
         return None
 
-def fetch_hdc_hha_only():
-    """專抓讓球盤 (HDC) 與 讓球主客和 (HHA)，不重複抓 HAD"""
-    odds_list = ["HDC", "EDC", "HHA", "EHH"]
+def fetch_pool_paired(odds_list):
+    """按馬會規則成對抓取盤口，覆蓋最多 600 場賽事"""
     results = {}
     for start_idx in range(1, 601, 60):
         vars_ml = {
@@ -88,7 +87,7 @@ def fetch_hdc_hha_only():
         }
         data = get_gql(QUERY_MATCH_LIST, vars_ml)
         if not data or data.get("errors"):
-            print(f"[HDC/HHA {start_idx}] API warning:", str(data.get("errors") if data else "No data")[:120])
+            print(f"[{odds_list} {start_idx}] API warning:", str(data.get("errors") if data else "No data")[:120])
             break
         batch = ((data.get("data") or {}).get("matches")) or []
         for m in batch:
@@ -115,7 +114,6 @@ def parse_hdc_hha_pools(pools_list):
     return hdc_val, hha_val
 
 def update_node_smart(row, prefix, captured_hk, hdc, hha, overwrite_all=False):
-    """逐個盤口獨立寫入或補填：若某盤口較遲開出，自動補填該空位"""
     changed = False
     if hdc and (overwrite_all or not row.get(f"{prefix}_hdc_h")):
         row[f"{prefix}_hdc_line"], row[f"{prefix}_hdc_h"], row[f"{prefix}_hdc_a"] = hdc
@@ -177,7 +175,6 @@ def main():
     now_hk_dt = now_utc.astimezone(HK_TZ)
     now_hk_str = now_hk_dt.strftime("%Y-%m-%d %H:%M:%S")
 
-    # 1. 已過開賽時間且仍為 pending 的節點標記為 missed
     for fb, r_old in rows_by_fb.items():
         ko_old = parse_hk_str(r_old.get("kickoff_hk"))
         if ko_old and now_hk_dt > ko_old:
@@ -185,12 +182,16 @@ def main():
                 if r_old.get(f"{n}_status") == "pending":
                     r_old[f"{n}_status"] = "missed"
 
-    # 2. 抓齊 HDC + HHA 兩大盤口
-    matches_map = fetch_hdc_hha_only()
+    # 分兩次成對抓取 HDC 與 HHA，避免觸發 BAD_REQUEST
+    hdc_map = fetch_pool_paired(["HDC", "EDC"])
+    time.sleep(0.2)
+    hha_map = fetch_pool_paired(["HHA", "EHH"])
+
+    all_fbs = sorted(set(hdc_map.keys()) | set(hha_map.keys()))
     updated = 0
 
-    for fb in sorted(matches_map.keys()):
-        base_m = matches_map[fb]
+    for fb in all_fbs:
+        base_m = hdc_map.get(fb) or hha_map.get(fb)
         ko_dt = parse_iso(base_m.get("kickOffTime"))
         if not ko_dt:
             continue
@@ -203,7 +204,8 @@ def main():
                         rows_by_fb[fb][f"{n}_status"] = "missed"
             continue
 
-        hdc_val, hha_val = parse_hdc_hha_pools(base_m.get("foPools"))
+        hdc_val, _ = parse_hdc_hha_pools(hdc_map.get(fb, {}).get("foPools"))
+        _, hha_val = parse_hdc_hha_pools(hha_map.get(fb, {}).get("foPools"))
         if not (hdc_val or hha_val):
             continue
 
@@ -230,28 +232,23 @@ def main():
             "mins_to_ko": str(mins_to_ko),
         })
 
-        # open 節點：允許後續補填較遲開出的盤口
         update_node_smart(row, "open", now_hk_str, hdc_val, hha_val, overwrite_all=False)
 
-        # within120 (賽前 60~120 分鐘)
         if 60 < mins_to_ko <= 120:
             update_node_smart(row, "within120", now_hk_str, hdc_val, hha_val, overwrite_all=False)
         elif 0 < mins_to_ko <= 60 and row.get("within120_status") == "pending":
             update_node_smart(row, "within120", now_hk_str, hdc_val, hha_val, overwrite_all=False)
 
-        # within60 (賽前 25~60 分鐘)
         if 25 < mins_to_ko <= 60:
             update_node_smart(row, "within60", now_hk_str, hdc_val, hha_val, overwrite_all=False)
         elif 0 < mins_to_ko <= 25 and row.get("within60_status") == "pending":
             update_node_smart(row, "within60", now_hk_str, hdc_val, hha_val, overwrite_all=False)
 
-        # within15 (賽前 25 分鐘內持續刷新最新臨場最後賠率)
         if 0 < mins_to_ko <= 25:
             update_node_smart(row, "within15", now_hk_str, hdc_val, hha_val, overwrite_all=True)
 
         updated += 1
 
-    # 3. 查詢過去 4 天所有已完場賽果並結算 HDC 與 HHA
     settled = 0
     try:
         start_d = (now_hk_dt - timedelta(days=4)).strftime("%Y-%m-%d")
@@ -296,7 +293,7 @@ def main():
         for fb in ordered_fbs:
             writer.writerow({k: rows_by_fb[fb].get(k, "") for k in FIELDNAMES})
 
-    print(f"[{now_hk_str}] HDC & HHA Only OK: fetched={len(matches_map)}, updated={updated}, settled={settled}")
+    print(f"[{now_hk_str}] HDC & HHA Only OK: HDC={len(hdc_map)}, HHA={len(hha_map)} | updated={updated}, settled={settled}")
 
 if __name__ == "__main__":
     main()
