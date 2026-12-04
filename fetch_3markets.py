@@ -70,32 +70,27 @@ def parse_hk_str(s):
     except Exception:
         return None
 
-def fetch_pool_paired(odds_list):
-    """按馬會規則成對抓取盤口，覆蓋最多 600 場賽事"""
+def fetch_pool_single_page(odds_list):
+    """抓取馬會預設放行的前 60 場有效盤口（避免第 2 頁觸發 BAD_REQUEST）"""
     results = {}
-    for start_idx in range(1, 601, 60):
-        vars_ml = {
-            "fbOddsTypes": odds_list,
-            "fbOddsTypesM": odds_list,
-            "inplayOnly": False,
-            "featuredMatchesOnly": False,
-            "startDate": None, "endDate": None, "tournIds": None, "matchIds": None,
-            "tournId": None, "tournProfileId": None, "subType": None,
-            "startIndex": start_idx, "endIndex": start_idx + 59,
-            "frontEndIds": None, "earlySettlementOnly": False, "showAllMatch": False,
-            "tday": None, "tIdList": None
-        }
-        data = get_gql(QUERY_MATCH_LIST, vars_ml)
-        if not data or data.get("errors"):
-            print(f"[{odds_list} {start_idx}] API warning:", str(data.get("errors") if data else "No data")[:120])
-            break
-        batch = ((data.get("data") or {}).get("matches")) or []
-        for m in batch:
-            fb = (m.get("frontEndId") or "").strip()
-            if fb:
-                results[fb] = m
-        if len(batch) < 60:
-            break
+    vars_ml = {
+        "fbOddsTypes": odds_list,
+        "fbOddsTypesM": odds_list,
+        "inplayOnly": False,
+        "featuredMatchesOnly": False,
+        "startDate": None, "endDate": None, "tournIds": None, "matchIds": None,
+        "tournId": None, "tournProfileId": None, "subType": None,
+        "startIndex": 1, "endIndex": 60,
+        "frontEndIds": None, "earlySettlementOnly": False, "showAllMatch": False,
+        "tday": None, "tIdList": None
+    }
+    data = get_gql(QUERY_MATCH_LIST, vars_ml)
+    if not data or data.get("errors"):
+        return {}
+    for m in (((data.get("data") or {}).get("matches")) or []):
+        fb = (m.get("frontEndId") or "").strip()
+        if fb:
+            results[fb] = m
     return results
 
 def parse_hdc_hha_pools(pools_list):
@@ -182,10 +177,10 @@ def main():
                 if r_old.get(f"{n}_status") == "pending":
                     r_old[f"{n}_status"] = "missed"
 
-    # 分兩次成對抓取 HDC 與 HHA，避免觸發 BAD_REQUEST
-    hdc_map = fetch_pool_paired(["HDC", "EDC"])
+    # 依次嘗試 HDC 與 HHA 合法組合
+    hdc_map = fetch_pool_single_page(["HDC", "EDC"]) or fetch_pool_single_page(["HDC"])
     time.sleep(0.2)
-    hha_map = fetch_pool_paired(["HHA", "EHH"])
+    hha_map = fetch_pool_single_page(["HHA"]) or fetch_pool_single_page(["HHA", "EHH"])
 
     all_fbs = sorted(set(hdc_map.keys()) | set(hha_map.keys()))
     updated = 0
@@ -249,21 +244,11 @@ def main():
 
         updated += 1
 
+    # 使用海外 IP 兼容的無日期預設賽果查詢，自動結算完場賽事
     settled = 0
     try:
-        start_d = (now_hk_dt - timedelta(days=4)).strftime("%Y-%m-%d")
-        end_d = now_hk_dt.strftime("%Y-%m-%d")
-        res_vars = {
-            "startDate": start_d,
-            "endDate": end_d,
-            "startIndex": 1,
-            "endIndex": 150,
-            "teamId": None
-        }
+        res_vars = {"variables": {"startDate": None, "endDate": None, "startIndex": None, "endIndex": None, "teamId": None}}
         res_data = get_gql(QUERY_MATCH_RESULTS, res_vars)
-        if not res_data or res_data.get("errors"):
-            res_data = get_gql(QUERY_MATCH_RESULTS, {"variables": {"startDate": None, "endDate": None, "startIndex": None, "endIndex": None, "teamId": None}})
-
         for mr in (((res_data.get("data") or {}).get("matches")) or []):
             fb = (mr.get("frontEndId") or "").strip()
             if fb not in rows_by_fb:
